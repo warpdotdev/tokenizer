@@ -51,3 +51,29 @@ func benchmarkTokenize(b *testing.B, c *Codec) {
 		}
 	}
 }
+
+// BenchmarkEncode*: unlike Count, Encode's returned tokens must be
+// independent copies (they must not alias the input's backing array), so
+// this covers the per-token strings.Clone cost Count doesn't pay.
+func BenchmarkEncodeO200kBase(b *testing.B) {
+	benchmarkEncode(b, NewO200kBase())
+}
+
+func BenchmarkEncodeCl100kBase(b *testing.B) {
+	benchmarkEncode(b, NewCl100kBase())
+}
+
+func BenchmarkEncodeR50kBase(b *testing.B) {
+	benchmarkEncode(b, NewR50kBase())
+}
+
+func benchmarkEncode(b *testing.B, c *Codec) {
+	text := benchText(20)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := c.Encode(text); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

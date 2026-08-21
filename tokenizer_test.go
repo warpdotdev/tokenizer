@@ -1,7 +1,9 @@
 package tokenizer_test
 
 import (
+	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/tiktoken-go/tokenizer"
 )
@@ -95,6 +97,92 @@ func TestP50kBase(t *testing.T) {
 	}
 
 	runTests(t, tok, tests)
+}
+
+// TestMalformedUTF8 checks that malformed UTF-8 input still produces the
+// token IDs regexp2's rune-buffer decoding has always produced (invalid
+// bytes replaced with U+FFFD before matching), not the raw bytes a naive
+// byte-index split would slice out. Decode isn't checked here: it
+// reconstructs the sanitized (U+FFFD) text, not the original malformed
+// bytes, which is pre-existing behavior unrelated to this fix.
+func TestMalformedUTF8(t *testing.T) {
+	o200k, err := tokenizer.Get(tokenizer.O200kBase)
+	if err != nil {
+		t.Fatalf("can't create tokenizer: %v", err)
+	}
+	cl100k, err := tokenizer.Get(tokenizer.Cl100kBase)
+	if err != nil {
+		t.Fatalf("can't create tokenizer: %v", err)
+	}
+
+	tests := []struct {
+		name      string
+		text      string
+		o200kIDs  []uint
+		cl100kIDs []uint
+	}{
+		{"lone continuation byte", "\xff", []uint{3251}, []uint{5809}},
+		{"lone continuation byte 0x80", "\x80", []uint{3251}, []uint{5809}},
+		{"truncated 2-byte lead", "\xc0", []uint{3251}, []uint{5809}},
+		{"truncated 3-byte sequence", "\xe0\x80", []uint{10123}, []uint{10178}},
+		{"truncated 4-byte sequence", "\xf0\x80\x80", []uint{72387}, []uint{58432}},
+		{"malformed byte inside valid text", "hello \xffworld", []uint{24912, 28151, 24169}, []uint{15339, 30433, 14957}},
+		{"malformed byte after valid prefix", "caf\xe9", []uint{176980, 3251}, []uint{69896, 5809}},
+		{"malformed bytes flanked by ASCII", string([]byte{0x41, 0xff, 0xfe, 0x42}), []uint{32, 10123, 33}, []uint{32, 10178, 33}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ids, _, err := o200k.Encode(tt.text)
+			if err != nil {
+				t.Fatalf("o200k: error encoding: %v", err)
+			}
+			if !sliceEqual(ids, tt.o200kIDs) {
+				t.Errorf("o200k: encoding mismatch - want: %v got: %v", tt.o200kIDs, ids)
+			}
+
+			ids, _, err = cl100k.Encode(tt.text)
+			if err != nil {
+				t.Fatalf("cl100k: error encoding: %v", err)
+			}
+			if !sliceEqual(ids, tt.cl100kIDs) {
+				t.Errorf("cl100k: encoding mismatch - want: %v got: %v", tt.cl100kIDs, ids)
+			}
+		})
+	}
+}
+
+// TestEncodeTokensDoNotAliasInput checks that Encode's returned token
+// strings are independent copies, not slices into the input's backing
+// array. tokenize's fast path slices pieces directly out of input; if
+// Encode returned those slices unmodified, retaining a single short token
+// would keep the entire input string reachable.
+func TestEncodeTokensDoNotAliasInput(t *testing.T) {
+	tok, err := tokenizer.Get(tokenizer.O200kBase)
+	if err != nil {
+		t.Fatalf("can't create tokenizer: %v", err)
+	}
+
+	input := strings.Repeat("hello world ", 1000)
+	_, tokens, err := tok.Encode(input)
+	if err != nil {
+		t.Fatalf("error encoding: %v", err)
+	}
+	if len(tokens) == 0 {
+		t.Fatal("expected at least one token")
+	}
+
+	inputStart := uintptr(unsafe.Pointer(unsafe.StringData(input)))
+	inputEnd := inputStart + uintptr(len(input))
+	for _, tok := range tokens {
+		if tok == "" {
+			continue
+		}
+		p := uintptr(unsafe.Pointer(unsafe.StringData(tok)))
+		if p >= inputStart && p < inputEnd {
+			t.Fatalf("token %q aliases input's backing array; Encode must return copies", tok)
+		}
+	}
 }
 
 func runTests(t *testing.T, tok tokenizer.Codec, tests []testCase) {

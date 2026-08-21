@@ -45,12 +45,15 @@ func (c *Codec) Encode(input string) ([]uint, []string, error) {
 }
 
 func (c *Codec) tokenize(input string, yield func(uint, string)) error {
-	match, err := c.splitRegexp.FindStringMatch(input)
+	// Split via byte index pairs instead of *Match values: each Match (and its
+	// String() copy) is a heap allocation that regexp2 can't pool, since the
+	// caller keeps the returned Match. Slicing input directly is allocation-free.
+	matches, err := c.splitRegexp.FindAllStringIndex(input, -1)
 	if err != nil {
 		return fmt.Errorf("error matching: %v", err)
 	}
-	for match != nil {
-		piece := match.String()
+	for _, m := range matches {
+		piece := input[m[0]:m[1]]
 		if id, ok := c.vocabulary[piece]; ok {
 			yield(id, piece)
 		} else {
@@ -60,10 +63,6 @@ func (c *Codec) tokenize(input string, yield func(uint, string)) error {
 				token := piece[parts[i].offset:parts[i+1].offset]
 				yield(c.vocabulary[token], token)
 			}
-		}
-		match, err = c.splitRegexp.FindNextMatch(match)
-		if err != nil {
-			return fmt.Errorf("error matching: %v", err)
 		}
 	}
 

@@ -3,6 +3,8 @@ package codec
 import (
 	"fmt"
 	"math"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/dlclark/regexp2/v2"
 )
@@ -38,13 +40,54 @@ func (c *Codec) Encode(input string) ([]uint, []string, error) {
 
 	err := c.tokenize(input, func(id uint, token string) {
 		ids = append(ids, id)
-		tokens = append(tokens, token)
+		// tokenize's fast path slices input directly, so token aliases
+		// input's backing array. Clone it so a caller retaining a returned
+		// token doesn't pin the entire (possibly much larger) input string.
+		tokens = append(tokens, strings.Clone(token))
 	})
 
 	return ids, tokens, err
 }
 
 func (c *Codec) tokenize(input string, yield func(uint, string)) error {
+	// FindAllStringIndex's byte offsets treat each invalid UTF-8 byte as its
+	// own rune position, same as regexp2's decoded rune buffer, but slicing
+	// input by those offsets returns the original invalid bytes rather than
+	// the U+FFFD replacement text FindStringMatch's rune round-trip produces.
+	// Malformed input is rare enough that falling back to the slower match
+	// path there, to keep token IDs unchanged, is the right trade.
+	if !utf8.ValidString(input) {
+		return c.tokenizeByMatch(input, yield)
+	}
+
+	// Split via byte index pairs instead of *Match values: each Match (and its
+	// String() copy) is a heap allocation that regexp2 can't pool, since the
+	// caller keeps the returned Match. Slicing input directly is allocation-free.
+	matches, err := c.splitRegexp.FindAllStringIndex(input, -1)
+	if err != nil {
+		return fmt.Errorf("error matching: %v", err)
+	}
+	for _, m := range matches {
+		piece := input[m[0]:m[1]]
+		if id, ok := c.vocabulary[piece]; ok {
+			yield(id, piece)
+		} else {
+			parts := c.mergePairs(piece)
+
+			for i := range len(parts) - 1 {
+				token := piece[parts[i].offset:parts[i+1].offset]
+				yield(c.vocabulary[token], token)
+			}
+		}
+	}
+
+	return nil
+}
+
+// tokenizeByMatch is the pre-optimization split. It's kept only for malformed
+// UTF-8 input, where regexp2's rune-buffer decoding must run so that token
+// boundaries and IDs match historical behavior.
+func (c *Codec) tokenizeByMatch(input string, yield func(uint, string)) error {
 	match, err := c.splitRegexp.FindStringMatch(input)
 	if err != nil {
 		return fmt.Errorf("error matching: %v", err)
